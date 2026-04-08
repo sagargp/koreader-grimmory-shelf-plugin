@@ -1,12 +1,11 @@
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
-local InputDialog = require("ui/widget/inputdialog")
+local MultiInputDialog = require("ui/widget/multiinputdialog")
 local UIManager = require("ui/uimanager")
 local InfoMessage = require("ui/widget/infomessage")
 local ButtonDialog = require("ui/widget/buttondialog")
+local LuaSettings = require("luasettings")
+local DataStorage = require("datastorage")
 local mime = require("mime")
-
-local CONFIG_PATH = "plugins/grimmory_shelf_sync_config.lua"
-local MAP_PATH = "plugins/grimmory_shelf_sync_map.lua"
 
 local function detect_default_base_dir()
     local settings = rawget(_G, "G_reader_settings")
@@ -20,7 +19,7 @@ local function detect_default_base_dir()
 end
 
 local DEFAULT_CONFIG = {
-    opds_url = "https://your.grimmory.host/opds/shelves/my-device",
+    opds_url = "https://example/api/v1/opds/catalog?shelfId=3",
     base_dir = detect_default_base_dir(),
     delete_missing = false,
     auth_username = "",
@@ -43,8 +42,6 @@ log("default base_dir =", DEFAULT_CONFIG.base_dir)
 local GrimmoryShelfSync = WidgetContainer:extend{
     name = "grimmory_shelf_sync",
     is_doc_only = false,
-    CONFIG_PATH = CONFIG_PATH,
-    MAP_PATH = MAP_PATH,
 }
 
 -- Filesystem helpers --------------------------------------------------------
@@ -57,29 +54,6 @@ local function mkdir_p(path)
     return ok == true or ok == 0
 end
 
-local function read_file(path, mode)
-    local file, err = io.open(path, mode or "rb")
-    if not file then
-        return nil, err
-    end
-    local content = file:read("*a")
-    file:close()
-    return content
-end
-
-local function write_file(path, data, mode)
-    local dir = path:match("^(.*)/[^/]+$")
-    if dir and dir ~= "" then
-        mkdir_p(dir)
-    end
-    local file, err = io.open(path, mode or "wb")
-    if not file then
-        return false, err
-    end
-    file:write(data)
-    file:close()
-    return true
-end
 
 local function file_exists(path)
     local file = io.open(path, "rb")
@@ -153,111 +127,38 @@ local function is_valid_rel_path(path)
     return path
 end
 
--- Lua serialization ---------------------------------------------------------
-local function serialize_lua(value, level)
-    level = level or 0
-    local indent = string.rep("  ", level)
-    local value_type = type(value)
-
-    if value_type == "table" then
-        local parts = {"{"}
-        local keys = {}
-        for key in pairs(value) do
-            table.insert(keys, key)
-        end
-        table.sort(keys, function(a, b)
-            local ta, tb = type(a), type(b)
-            if ta == tb and ta == "string" then
-                return a < b
-            end
-            return tostring(a) < tostring(b)
-        end)
-
-        for _, key in ipairs(keys) do
-            local entry_value = value[key]
-            local key_repr
-            if type(key) == "string" then
-                key_repr = string.format("[%q]", key)
-            else
-                key_repr = "[" .. tostring(key) .. "]"
-            end
-            local serialized = serialize_lua(entry_value, level + 1)
-            table.insert(parts, string.rep("  ", level + 1) .. key_repr .. " = " .. serialized .. ",")
-        end
-
-        table.insert(parts, indent .. "}")
-        return table.concat(parts, "\n")
-    elseif value_type == "string" then
-        return string.format("%q", value)
-    elseif value_type == "number" or value_type == "boolean" then
-        return tostring(value)
-    end
-    return "nil"
-end
-
-local function serialize_table(tbl)
-    return "return " .. serialize_lua(tbl, 0) .. "\n"
-end
 
 -- Config + map handling -----------------------------------------------------
+function GrimmoryShelfSync:_get_settings()
+    if not self._settings then
+        self._settings = LuaSettings:open(
+            DataStorage:getSettingsDir() .. "/grimmory_shelf_sync.lua"
+        )
+    end
+    return self._settings
+end
+
 function GrimmoryShelfSync:load_config()
-    log("loading config:", CONFIG_PATH)
-    local loaded = {}
-    local ok, result = pcall(dofile, CONFIG_PATH)
-    if ok and type(result) == "table" then
-        log("config loaded successfully")
-        loaded = result
-    else
-        log("config missing or invalid, recreating defaults")
-    end
-
+    local saved = self:_get_settings():readSetting("config") or {}
     local config = {}
-    local needs_write = not ok or type(result) ~= "table"
-    for key, value in pairs(DEFAULT_CONFIG) do
-        if loaded[key] == nil then
-            needs_write = true
-        end
-        config[key] = loaded[key] ~= nil and loaded[key] or value
+    for key, default in pairs(DEFAULT_CONFIG) do
+        config[key] = saved[key] ~= nil and saved[key] or default
     end
-
-    if needs_write then
-        log("writing default config")
-        self:save_config(config)
-    end
-
-    log("effective config base_dir =", config.base_dir)
     return config
 end
 
 function GrimmoryShelfSync:save_config(config)
-    local data = serialize_table(config)
-    local ok, err = write_file(CONFIG_PATH, data, "wb")
-    if not ok then
-        log("failed to write config:", err or "unknown error")
-    end
+    self:_get_settings():saveSetting("config", config)
+    self:_get_settings():flush()
 end
 
 function GrimmoryShelfSync:load_map()
-    log("loading map:", MAP_PATH)
-    local ok, result = pcall(dofile, MAP_PATH)
-    if ok and type(result) == "table" then
-        local count = 0
-        for _ in pairs(result) do
-            count = count + 1
-        end
-        log("map loaded with", count, "entries")
-        return result
-    end
-    log("map missing or invalid, starting fresh")
-    return {}
+    return self:_get_settings():readSetting("map") or {}
 end
 
 function GrimmoryShelfSync:save_map(map)
-    local data = serialize_table(map)
-    local ok, err = write_file(MAP_PATH, data, "wb")
-    if not ok then
-        log("failed to save map:", err or "unknown error")
-    end
+    self:_get_settings():saveSetting("map", map)
+    self:_get_settings():flush()
 end
 
 -- OPDS parsing --------------------------------------------------------------
@@ -724,130 +625,97 @@ local function build_config_update(config, overrides)
     return base
 end
 
-function GrimmoryShelfSync:set_opds_url()
+function GrimmoryShelfSync:show_settings(prefill_fields, prefill_delete_missing)
     local config = self:load_config()
-    local input_dialog
-    input_dialog = InputDialog:new{
-        title = "Set OPDS URL",
-        input = config.opds_url or "",
-        input_hint = "OPDS feed URL",
+    local initial_url      = (prefill_fields and prefill_fields[1]) or config.opds_url or ""
+    local initial_username = (prefill_fields and prefill_fields[2]) or config.auth_username or ""
+    local initial_password = (prefill_fields and prefill_fields[3]) or config.auth_password or ""
+    local initial_base_dir = (prefill_fields and prefill_fields[4]) or config.base_dir or DEFAULT_CONFIG.base_dir
+    local delete_missing
+    if prefill_delete_missing ~= nil then
+        delete_missing = prefill_delete_missing
+    else
+        delete_missing = config.delete_missing ~= nil and config.delete_missing
+                         or DEFAULT_CONFIG.delete_missing
+    end
+
+    local dialog
+    dialog = MultiInputDialog:new{
+        title = "Grimmory Settings",
+        fields = {
+            {
+                description = "OPDS URL *",
+                text        = initial_url,
+                hint        = "https://your.grimmory.host/opds/shelves/my-device",
+            },
+            {
+                description = "Username",
+                text        = initial_username,
+                hint        = "optional",
+            },
+            {
+                description = "Password",
+                text        = initial_password,
+                hint        = "optional",
+            },
+            {
+                description = "Download folder",
+                text        = initial_base_dir,
+                hint        = detect_default_base_dir(),
+            },
+        },
         buttons = {
             {
                 {
-                    text = "Cancel",
-                    id = "close",
+                    text = "Delete missing: " .. (delete_missing and "ON" or "OFF"),
                     callback = function()
-                        UIManager:close(input_dialog)
+                        local fields = dialog:getFields()
+                        UIManager:close(dialog)
+                        self:show_settings(fields, not delete_missing)
+                    end,
+                },
+            },
+            {
+                {
+                    text = "Cancel",
+                    id   = "close",
+                    callback = function()
+                        UIManager:close(dialog)
                     end,
                 },
                 {
-                    text = "OK",
+                    text             = "Save",
                     is_enter_default = true,
                     callback = function()
-                        local value = (input_dialog:getInputText() or ""):match("^%s*(.-)%s*$")
-                        if value and value ~= "" then
-                            self:save_config(build_config_update(config, { opds_url = value }))
-                            UIManager:close(input_dialog)
+                        local fields = dialog:getFields()
+                        local url = trim(fields[1] or "")
+                        if url == "" then
                             UIManager:show(InfoMessage:new{
-                                text = "OPDS URL saved",
+                                text    = "OPDS URL cannot be empty",
                                 timeout = 2,
                             })
-                        else
-                            UIManager:show(InfoMessage:new{
-                                text = "OPDS URL cannot be empty",
-                                timeout = 2,
-                            })
+                            return
                         end
+                        local base_dir = trim(fields[4] or "")
+                        if base_dir == "" then
+                            base_dir = detect_default_base_dir()
+                        end
+                        self:save_config(build_config_update(config, {
+                            opds_url       = url,
+                            auth_username  = fields[2] or "",
+                            auth_password  = fields[3] or "",
+                            base_dir       = base_dir,
+                            delete_missing = delete_missing,
+                        }))
+                        UIManager:close(dialog)
+                        UIManager:show(InfoMessage:new{ text = "Settings saved", timeout = 2 })
                     end,
                 },
-            }
+            },
         },
     }
-    UIManager:show(input_dialog)
-    input_dialog:onShowKeyboard()
-end
-
-function GrimmoryShelfSync:set_username()
-    local config = self:load_config()
-    local input_dialog
-    input_dialog = InputDialog:new{
-        title = "Set Username",
-        input = config.auth_username or "",
-        input_hint = "Authentication username (optional)",
-        buttons = {
-            {
-                {
-                    text = "Cancel",
-                    id = "close",
-                    callback = function()
-                        UIManager:close(input_dialog)
-                    end,
-                },
-                {
-                    text = "OK",
-                    is_enter_default = true,
-                    callback = function()
-                        local value = input_dialog:getInputText() or ""
-                        self:save_config(build_config_update(config, { auth_username = value }))
-                        UIManager:close(input_dialog)
-                        UIManager:show(InfoMessage:new{
-                            text = "Username saved",
-                            timeout = 2,
-                        })
-                    end,
-                },
-            }
-        },
-    }
-    UIManager:show(input_dialog)
-    input_dialog:onShowKeyboard()
-end
-
-function GrimmoryShelfSync:set_password()
-    local config = self:load_config()
-    local input_dialog
-    input_dialog = InputDialog:new{
-        title = "Set Password",
-        input = config.auth_password or "",
-        input_hint = "Authentication password (optional)",
-        text_type = "password",
-        buttons = {
-            {
-                {
-                    text = "Cancel",
-                    id = "close",
-                    callback = function()
-                        UIManager:close(input_dialog)
-                    end,
-                },
-                {
-                    text = "OK",
-                    is_enter_default = true,
-                    callback = function()
-                        local value = input_dialog:getInputText() or ""
-                        self:save_config(build_config_update(config, { auth_password = value }))
-                        UIManager:close(input_dialog)
-                        UIManager:show(InfoMessage:new{
-                            text = "Password saved",
-                            timeout = 2,
-                        })
-                    end,
-                },
-            }
-        },
-    }
-    UIManager:show(input_dialog)
-    input_dialog:onShowKeyboard()
-end
-
-function GrimmoryShelfSync:toggle_delete_missing()
-    local config = self:load_config()
-    local new_delete_missing = not (config.delete_missing ~= nil and config.delete_missing or DEFAULT_CONFIG.delete_missing)
-    self:save_config(build_config_update(config, { delete_missing = new_delete_missing }))
-    UIManager:show(InfoMessage:new{
-        text = string.format("Delete missing: %s", new_delete_missing and "enabled" or "disabled"),
-        timeout = 2,
-    })
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
 end
 
 -- KOReader menu integration -------------------------------------------------
@@ -855,49 +723,28 @@ function GrimmoryShelfSync:init()
     self.ui.menu:registerToMainMenu(self)
 end
 
+-- Named entry point so SimpleUI's QuickAction scanner can find this plugin.
+-- Tapping the QuickAction tile triggers a sync directly.
+function GrimmoryShelfSync:show()
+    self:sync()
+end
+
 function GrimmoryShelfSync:addToMainMenu(menu_items)
     -- Menu items are inserted via insert_menu.lua after cloud_storage
     -- These are the actual menu item definitions that will be placed by insert_menu.lua
     menu_items.grimmory_shelf_sync = {
         text = "Grimmory Shelf Sync",
-        callback = function()
-            self:sync()
-        end,
-    }
-
-    menu_items.grimmory_shelf_sync_configure = {
-        text = "Grimmory Configuration",
         sub_item_table = {
             {
-                text = "Set URL",
+                text = "Sync now",
                 callback = function()
-                    self:set_opds_url()
+                    self:sync()
                 end,
             },
             {
-                text = "Set Username",
+                text = "Configure",
                 callback = function()
-                    self:set_username()
-                end,
-            },
-            {
-                text = "Set Password",
-                callback = function()
-                    self:set_password()
-                end,
-            },
-            {
-                text_func = function()
-                    local config = self:load_config()
-                    local delete_missing_enabled = config.delete_missing ~= nil and config.delete_missing or DEFAULT_CONFIG.delete_missing
-                    return (delete_missing_enabled and "☑ " or "☐ ") .. "Delete missing"
-                end,
-                callback = function(touchmenu_instance)
-                    self:toggle_delete_missing()
-                    -- Refresh menu to show updated checkbox state
-                    if touchmenu_instance then
-                        touchmenu_instance:updateItems()
-                    end
+                    self:show_settings()
                 end,
             },
         },

@@ -10,7 +10,6 @@ for index, value in ipairs(filemanager_order.tools) do
     end
 end
 
--- Insert both menu items after cloud_storage
+-- Insert menu item after cloud_storage
 table.insert(filemanager_order.tools, pos, "grimmory_shelf_sync")
-table.insert(filemanager_order.tools, pos + 1, "grimmory_shelf_sync_configure")
 
